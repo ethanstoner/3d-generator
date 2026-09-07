@@ -15,3 +15,4 @@ CLAUDE.md
 *.obj
 *.ckpt
 *.safetensors
+.worktrees/
