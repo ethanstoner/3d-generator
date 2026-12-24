@@ -1,15 +1,17 @@
 # 3d generator (Qorlyt)
 
-A small web app that turns a single image into a downloadable 3D model (GLB) in about 90 seconds, powered by a local ComfyUI + Hunyuan3D 2.1 pipeline running on my own GPU. Deployed for friends as **Qorlyt**.
+A web app that turns one image into a textured 3D model (GLB) in about 90 seconds, on my own GPU. Friends use it as **Qorlyt** to make models for Blender, Unity and Roblox Studio.
 
-Built so a couple of friends could drop in an image, watch real-time progress, and pull down a textured `.glb` they can open in Blender, Unity, or Roblox Studio.
+![Left: the upload form. Right: a finished textured model in the browser viewer](docs/screenshots/image-to-model.png)
 
-> **~90 seconds** is the median of the 64 Hunyuan3D 2.1 generations recorded in this
-> app's own `history.json` (all at 4k triangles, on an RTX 4090): median 91s, mean
-> 95.9s, range 80–150s. Each figure is wall-clock time measured around the job by
-> the backend. Expect a different number on different hardware.
+### Highlights
 
-![main app](docs/screenshots/main-app.png)
+- **About 90 seconds per model:** median 91s over the 64 Hunyuan3D 2.1 generations in the app's own history (range 80–150s, 4k triangles, RTX 4090).
+- **A queue that survives restarts:** jobs run one at a time on the GPU, and waiting work is saved to disk and replayed on startup.
+- **Live progress:** ComfyUI's per-node WebSocket events become a percentage and a stage in the browser.
+- **Bulk upload of up to 50 images,** where one bad file is skipped and reported instead of failing the batch.
+
+**Python · FastAPI · ComfyUI · Hunyuan3D 2.1 · Ollama · WebSockets · JavaScript · Cloudflare Tunnel**
 
 ## What it does
 
