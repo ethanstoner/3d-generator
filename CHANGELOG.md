@@ -4,6 +4,39 @@ All notable changes to this project. Dates are when the change went live on
 **https://qorlyt.com/**. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+### Security
+- **Job ids could leave the jobs folder.** `DELETE /api/history/..` deleted the
+  project folder, and both zip endpoints could read any folder the server could,
+  `.env` included. Needed a login. Ids are now checked before they reach the disk.
+- **A saved name could run script** for anyone who opened it from history.
+- **Sessions now expire on the server** after 7 days and end when the password
+  changes. The placeholder `SECRET_KEY` is no longer used to sign them: without
+  one set, the key is random at each start. Everyone signs in again once.
+- Wrong passwords are limited to 10 per address in 5 minutes.
+- Model files, textures and thumbnails are no longer marked cacheable by a CDN.
+
+### Fixed
+- **A clean shutdown lost the running job.** It now stays on record and runs again.
+- **ComfyUI being offline emptied the queue**: each waiting job failed in turn and
+  its upload was deleted. The queue now waits.
+- The untextured model came from an old run once ComfyUI had written 200 of them.
+- A file that is not an image but is named like one is skipped at upload.
+- A run cancelled in ComfyUI held up the queue for 10 minutes or more.
+- A run that produced no model was marked as completed.
+- A half-written `history.json` was replaced by an empty one. Writes are now
+  atomic, and an unreadable file is kept.
+- Zip downloads failed for names in a non-Latin script.
+- A batch reopened after a restart was missing the items already finished.
+- Names saved while a job was still running were lost on restart.
+- Errors say what went wrong (a missing node, a lost connection) without the GPU
+  host's address.
+- The page got stuck on "NaN%" for a job the server no longer had, showed "gpu
+  offline" when the session had ended, and could show the previous item's texture.
+- `start.bat` and `start_all.bat` use the venv from the README. `stop_all.bat`
+  stops the backend completely and leaves other Ollama servers alone.
+
 ## 2026-08-22
 
 ### Added

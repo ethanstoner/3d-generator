@@ -2,12 +2,15 @@
 
 A web app that turns one image into a textured 3D model (GLB) in about 90 seconds, on my own GPU. Friends use it as **Qorlyt** to make models for Blender, Unity and Roblox Studio.
 
-![Left: the upload form. Right: a finished textured model in the browser viewer](docs/screenshots/image-to-model.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.png">
+  <img src="docs/architecture-light.png" alt="An image goes from the browser to a FastAPI backend, into a queue that survives restarts, then to ComfyUI running Hunyuan3D 2.1 on my own GPU. The finished 3D model comes back to the browser to view and download.">
+</picture>
 
 ### Highlights
 
 - **About 90 seconds per model:** median 91s over the 64 Hunyuan3D 2.1 generations in the app's own history (range 80–150s, 4k triangles, RTX 4090).
-- **A queue that survives restarts:** jobs run one at a time on the GPU, and waiting work is saved to disk and replayed on startup.
+- **A queue that survives restarts:** jobs run one at a time on the GPU. Work is saved to disk and replayed on startup, and if ComfyUI goes down the queue waits for it.
 - **Live progress:** ComfyUI's per-node WebSocket events become a percentage and a stage in the browser.
 - **Bulk upload of up to 50 images,** where one bad file is skipped and reported instead of failing the batch.
 
@@ -22,32 +25,25 @@ A web app that turns one image into a textured 3D model (GLB) in about 90 second
 - **Model stats** — every result shows triangle count, file size, and generation time
 - **Live GPU status** — the frontend pings the backend, which pings the GPU host; the dot in the header goes green when the rig is reachable, red when it's offline (powered down, network issue, ComfyUI restarting). The Generate button auto-disables when offline so users don't queue jobs that can't run.
 - **Bulk upload** — drop in up to 50 images at once; they queue and generate one after another, with a batch tray showing what is waiting, rendering and done. Selected results come down as a single zip. An unusable file is skipped and reported rather than failing the batch.
-- **Async job queue** — multiple friends can submit at once. Jobs run one at a time on the GPU; everyone else sees their queue position and an ETA computed from a ~90s per-job estimate. Queued work is mirrored to disk and replayed on startup, so a restart doesn't drop a batch left running.
+- **Async job queue** — multiple friends can submit at once. Jobs run one at a time on the GPU; everyone else sees their queue position and an ETA computed from a ~90s per-job estimate. Queued work is mirrored to disk and replayed on startup, so a restart doesn't drop a batch left running. If ComfyUI is unreachable, waiting jobs hold until it is back.
 - **Item metadata** — name and description are editable and persist per item (AI naming is one source, not the only one); items can be flagged "uploaded to Roblox" so a shared group doesn't upload the same thing twice.
 - **Real-time progress** — the backend holds a persistent WebSocket to ComfyUI, mapping per-node progress events back to the user's job and pushing percentage + current stage to the browser (polled every 2s).
 - **Persistent history** — every generation is stored on disk; users can re-open any past result in the 3D viewer or download the zip later without re-running the workflow.
 - **Three preview tabs** — textured model, untextured mesh, and the standalone texture map, all rendered in-browser with Google's `<model-viewer>` web component.
-- **Shared-password auth** — signed cookie via `itsdangerous`, 7-day session.
+- **Shared-password auth** — signed cookie via `itsdangerous`, 7-day session that ends early if the password changes, and a limit of 10 wrong passwords per address in 5 minutes.
 
-| password gate | prompt helper (local LLM) | finished model + AI naming |
+| password gate | prompt helper (local LLM) | finished model, 100 s |
 | --- | --- | --- |
-| ![password gate](docs/screenshots/homepage.png) | ![prompt helper](docs/screenshots/prompt-helper.png) | ![finished generation](docs/screenshots/past-generation.png) |
+| ![password gate](docs/screenshots/homepage.png) | ![prompt helper](docs/screenshots/prompt-helper.png) | ![A finished guitar model in the browser viewer, with its name, stats and download button](docs/screenshots/past-generation.png) |
 
 ## Architecture
 
-```
-┌────────────────┐    HTTPS     ┌────────────────────┐    HTTP + WS    ┌─────────────────┐
-│  Browser       │ ───────────► │  FastAPI (Linux)   │ ──────────────► │  ComfyUI (GPU)  │
-│  vanilla JS    │              │  - auth            │                 │  Hunyuan3D 2.1  │
-│  model-viewer  │ ◄─────────── │  - queue worker    │ ◄────────────── │  on RTX GPU     │
-└────────────────┘   poll 2s    │  - WS progress map │   per-node      └─────────────────┘
-                                │  - history (JSON)  │   progress
-                                └────────────────────┘
-```
+The picture at the top is the whole path. The browser polls every 2 seconds, and
+the backend turns ComfyUI's per-node events into the percentage it shows.
 
 - **Backend** — FastAPI, async queue worker (`asyncio.Queue`), a `gpu_lock` that serializes ComfyUI jobs and Ollama prompt-help calls so they never compete for VRAM, `httpx` for ComfyUI REST, `websockets` for live progress, `itsdangerous` for cookie signing
 - **Frontend** — single-file vanilla HTML/CSS/JS, no build step, Google `<model-viewer>` (self-hosted, not CDN) for GLB rendering
-- **3D pipeline** — ComfyUI workflow (`backend/workflows/image_to_3d.json`) running Hunyuan3D 2.1 image-to-3D on a separate Linux GPU box
+- **3D pipeline** — ComfyUI workflow (`backend/workflows/image_to_3d.json`) running Hunyuan3D 2.1 image-to-3D on a separate GPU box
 - **Prompt helper** — local Ollama (`llama3.2:3b`) on the same GPU host, called with `format: json` and `keep_alive: 0` so the model unloads after responding
 - **Storage** — per-job directory on disk (`jobs/<id>/`), `history.json` as the index
 - **Deploy** — Cloudflare Tunnel fronts the FastAPI app; no inbound ports exposed
@@ -64,7 +60,10 @@ backend/
   workflows/
     image_to_3d.json   # Hunyuan3D workflow template
 tests/
-  test_smoke.py        # auth, validation, helpers, pending queue (no GPU needed)
+  test_smoke.py        # auth, validation, helpers, pending queue
+  test_audit.py        # the real app against a stand-in ComfyUI: restarts, outages, sessions
+  test_browser.py      # the page in a real browser (skipped without Playwright)
+  fake_comfyui.py      # the stand-in: same routes and WebSocket events, no GPU
 frontend/
   index.html
   app.js               # auth, upload, polling, history, model-viewer wiring
@@ -92,6 +91,7 @@ not work.
 | --- | --- |
 | `Hy3DMeshGenerator`, `Hy3DMultiViewsGenerator`, `Hy3DBakeMultiViews`, `Hy3DInPaint`, `Hy3D21VAELoader`, `Hy3D21VAEDecode`, `Hy3D21CameraConfig`, `Hy3D21MeshUVWrap`, `Hy3D21PostprocessMesh`, `Hy3D21ExportMesh`, `Hy3D21LoadImageWithTransparency` | a ComfyUI Hunyuan3D 2.1 wrapper node pack |
 | `Image Remove Background (rembg)` | a rembg background-removal node pack |
+| `INTConstant` | ComfyUI-KJNodes |
 
 **Model weights** (Hunyuan3D 2.1, downloaded into your ComfyUI install, not here):
 
@@ -112,8 +112,8 @@ venv/bin/python -m uvicorn backend.main:app --host 0.0.0.0 --port 8090
 ```
 
 Open `http://localhost:8090`. On Windows, `start_all.bat` brings up Ollama,
-ComfyUI and the backend together (set `COMFYUI_BAT` to your ComfyUI launcher
-first); `stop_all.bat` tears them down.
+ComfyUI and the backend together, with the backend on port 8080 (set
+`COMFYUI_BAT` to your ComfyUI launcher first); `stop_all.bat` tears them down.
 
 ### Configuration
 
@@ -122,7 +122,7 @@ first); `stop_all.bat` tears them down.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `SITE_PASSWORD` | `change-me` | Shared password for the gate. **Change it.** |
-| `SECRET_KEY` | `change-me` | Signs the session cookie. **Change it.** |
+| `SECRET_KEY` | random at each start | Signs the session cookie. Set it to any long random string, or everyone is logged out when the server restarts. |
 | `COMFYUI_URL` | `http://127.0.0.1:8188` | Where ComfyUI is reachable |
 | `COMFYUI_OUTPUT_DIR` | unset | ComfyUI's output dir, if the app can see it on disk. When unset the exported GLB is fetched over HTTP instead |
 | `OLLAMA_URL` | `http://127.0.0.1:11435` | Ollama endpoint (note: not the default 11434) |
@@ -136,10 +136,15 @@ venv/bin/pip install -r backend/requirements-dev.txt
 venv/bin/python -m pytest tests/
 ```
 
-35 tests covering auth and cookie flags, upload validation, the filename and
-description helpers, and the pending-queue round trip. They stub nothing out but
-need no GPU, no ComfyUI and no Ollama, so they run on a clean clone in a few
-seconds. The GPU pipeline itself is not covered by automated tests.
+72 tests, no GPU, ComfyUI or Ollama needed. Most run the real app in its own
+process against a stand-in ComfyUI that speaks the same HTTP and WebSocket
+protocol: a clean shutdown mid-job, ComfyUI going down with a queue waiting, a
+rejected workflow, job ids that try to leave the jobs folder, expired and forged
+sessions. The suite takes a few minutes, since it restarts servers for real.
+
+Eight of the 72 drive the page in a browser and are skipped unless Playwright is
+there (`pip install playwright`, then `playwright install chromium`). The 3D
+pipeline itself, and the Ollama models, are not covered by automated tests.
 
 ## API
 
