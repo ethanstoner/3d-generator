@@ -1,6 +1,9 @@
 import os
 import re
+import hmac
 import json
+import hashlib
+import secrets
 import uuid
 import time
 import shutil
@@ -9,7 +12,9 @@ import asyncio
 import zipfile
 import io
 import base64
+from collections import deque
 from pathlib import Path
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 load_dotenv()
@@ -17,11 +22,15 @@ load_dotenv()
 from fastapi import FastAPI, Request, Response, UploadFile, File, Form, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
-from itsdangerous import URLSafeSerializer
+from itsdangerous import URLSafeTimedSerializer
 from pydantic import BaseModel
 
 from backend import comfyui
 from backend import llm
+
+
+class AuthRequest(BaseModel):
+    password: str
 
 
 class PromptHelpRequest(BaseModel):
@@ -48,15 +57,39 @@ def _safe_filename(name: str) -> str:
     name = re.sub(r"\s+", "_", name.strip())
     return name[:60].strip("._-")
 
-SITE_PASSWORD = os.getenv("SITE_PASSWORD", "change-me")
-SECRET_KEY = os.getenv("SECRET_KEY", "change-me")
+PLACEHOLDER = "change-me"
+SITE_PASSWORD = os.getenv("SITE_PASSWORD") or PLACEHOLDER
+SECRET_KEY = os.getenv("SECRET_KEY") or PLACEHOLDER
+if SITE_PASSWORD == PLACEHOLDER:
+    print("[auth] WARNING: SITE_PASSWORD is not set, so the password is the public default")
+if SECRET_KEY == PLACEHOLDER:
+    # The placeholder is in a public repo: anyone could sign their own cookie
+    # with it. A random key is safe, at the cost of logging everyone out on restart.
+    SECRET_KEY = secrets.token_hex(32)
+    print("[auth] SECRET_KEY is not set: using a random one, so sessions end when the server restarts")
 COOKIE_NAME = "session"
+SESSION_SECONDS = 86400 * 7
 JOBS_DIR = Path(__file__).parent.parent / "jobs"
 WORKFLOWS_DIR = Path(__file__).parent / "workflows"
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 ALLOWED_TRIANGLES = {4000, 10000, 20000, 40000}
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+GPU_RETRY_SECONDS = 5  # how often a waiting job checks whether ComfyUI is back
 
-signer = URLSafeSerializer(SECRET_KEY)
+# The password is part of the salt, so changing it ends every open session.
+signer = URLSafeTimedSerializer(
+    SECRET_KEY, salt="session:" + hashlib.sha256(SITE_PASSWORD.encode()).hexdigest())
+
+JOB_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def _job_dir(job_id: str) -> Path:
+    """The folder for a job. Ids come from the URL or a request body and end up
+    in rmtree and zip calls, so anything but a real id ('..', an absolute path)
+    is refused here."""
+    if not JOB_ID.fullmatch(job_id):
+        raise HTTPException(404, detail="job not found")
+    return JOBS_DIR / job_id
 
 app = FastAPI()
 
@@ -77,16 +110,40 @@ PROMPT_HELP_LOCK_TIMEOUT = 90  # seconds a prompt-help call will wait for the lo
 # --- History (persistent JSON file) ---
 HISTORY_FILE = JOBS_DIR / "history.json"
 
-def load_history() -> list[dict]:
-    if HISTORY_FILE.exists():
-        try:
-            return json.loads(HISTORY_FILE.read_text())
-        except Exception:
-            return []
+def _load_records(path: Path) -> list[dict]:
+    try:
+        records = json.loads(path.read_text())
+        if isinstance(records, list):
+            return [r for r in records if isinstance(r, dict)]
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        pass
+    # Unreadable. Set it aside: returning [] alone would let the next save
+    # overwrite the only copy.
+    aside = path.with_name(f"{path.name}.unreadable-{int(time.time())}")
+    os.replace(path, aside)
+    print(f"[storage] {path.name} could not be read, kept as {aside.name}")
     return []
 
+def _save_records(path: Path, records: list[dict]):
+    """Write to a temp file and swap it in, so a crash or power cut mid-write
+    leaves the previous version instead of half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(records, indent=2))
+    for attempt in range(5):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:  # Windows: a virus scanner or editor has it open
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+
+def load_history() -> list[dict]:
+    return _load_records(HISTORY_FILE)
+
 def save_history(history: list[dict]):
-    HISTORY_FILE.write_text(json.dumps(history, indent=2))
+    _save_records(HISTORY_FILE, history)
 
 def append_history(entry: dict):
     history = load_history()
@@ -109,20 +166,17 @@ def update_history(job_id: str, fields: dict):
 PENDING_FILE = JOBS_DIR / "pending.json"
 
 def load_pending() -> list[dict]:
-    if PENDING_FILE.exists():
-        try:
-            records = json.loads(PENDING_FILE.read_text())
-            if isinstance(records, list):
-                return [r for r in records if isinstance(r, dict)]
-        except Exception:
-            return []
-    return []
+    try:
+        return _load_records(PENDING_FILE)
+    except OSError as e:
+        print(f"[pending] could not read {PENDING_FILE.name}: {e}")
+        return []
 
 def save_pending(records: list[dict]):
     # Never let a bad write take the server down — a lost pending record costs
     # one re-upload, an unhandled exception costs the whole queue.
     try:
-        PENDING_FILE.write_text(json.dumps(records, indent=2))
+        _save_records(PENDING_FILE, records)
     except OSError as e:
         print(f"[pending] could not write {PENDING_FILE.name}: {e}")
 
@@ -143,15 +197,10 @@ PROMPT_HISTORY_FILE = JOBS_DIR / "prompt_history.json"
 PROMPT_HISTORY_MAX = 50
 
 def load_prompt_history() -> list[dict]:
-    if PROMPT_HISTORY_FILE.exists():
-        try:
-            return json.loads(PROMPT_HISTORY_FILE.read_text())
-        except Exception:
-            return []
-    return []
+    return _load_records(PROMPT_HISTORY_FILE)
 
 def save_prompt_history(history: list[dict]):
-    PROMPT_HISTORY_FILE.write_text(json.dumps(history, indent=2))
+    _save_records(PROMPT_HISTORY_FILE, history)
 
 def append_prompt_history(entry: dict):
     history = load_prompt_history()
@@ -166,26 +215,35 @@ async def queue_worker():
     global active_job_id
     while True:
         job_id, input_path, filename, triangles = await job_queue.get()
-        active_job_id = job_id
-        if job_id in queue_order:
-            queue_order.remove(job_id)
-        # Update positions for remaining queued jobs
-        for i, qid in enumerate(queue_order):
-            if qid in jobs:
-                jobs[qid]["queue_position"] = i + 1
         try:
+            # ComfyUI may be restarting, or still booting after the whole box
+            # did. Hold the queue until it answers: running anyway would fail
+            # every waiting job in turn, and a failed job loses its upload.
+            while job_id in jobs and not await comfyui.is_online():
+                await asyncio.sleep(GPU_RETRY_SECONDS)
+            if job_id not in jobs:
+                continue  # deleted while it waited
+            active_job_id = job_id
+            if job_id in queue_order:
+                queue_order.remove(job_id)
             async with gpu_lock:
                 await _run_job(job_id, input_path, filename, triangles)
         except Exception as e:
             if job_id in jobs:
                 jobs[job_id]["status"] = "failed"
-                jobs[job_id]["error"] = str(e)
+                jobs[job_id]["error"] = comfyui.describe_error(e)
         finally:
-            # Terminal either way (completed or failed) — drop the restart
-            # record here so there's one place that can't be forgotten.
-            remove_pending(job_id)
             active_job_id = None
             job_queue.task_done()
+        # Terminal either way (completed or failed), so the restart record can
+        # go. Not in `finally`: a clean shutdown cancels this task mid-job, and
+        # that job has to stay on record to be run again.
+        remove_pending(job_id)
+
+
+def _queue_position(job_id: str) -> int:
+    """1 = next to start. 0 = not waiting."""
+    return queue_order.index(job_id) + 1 if job_id in queue_order else 0
 
 
 # --- Startup ---
@@ -261,16 +319,41 @@ def check_auth(request: Request):
     if not cookie:
         raise HTTPException(401, "not authenticated")
     try:
-        signer.loads(cookie)
+        signer.loads(cookie, max_age=SESSION_SECONDS)
     except Exception:
         raise HTTPException(401, "invalid session")
 
 
+# One shared password guards everything, so slow down guessing: 10 wrong tries
+# from one address, then a wait. uvicorn has already resolved request.client
+# from X-Forwarded-For when a local proxy such as cloudflared is in front.
+LOGIN_TRIES = 10
+LOGIN_WINDOW = 300  # seconds
+failed_logins: dict[str, deque] = {}
+
+
+def _recent_failures(address: str) -> deque:
+    cutoff = time.monotonic() - LOGIN_WINDOW
+    for key in list(failed_logins):
+        times = failed_logins[key]
+        while times and times[0] < cutoff:
+            times.popleft()
+        if not times:
+            del failed_logins[key]
+    return failed_logins.get(address, deque())
+
+
 @app.post("/api/auth")
-async def auth(request: Request, response: Response):
-    body = await request.json()
-    if body.get("password") != SITE_PASSWORD:
+async def auth(body: AuthRequest, request: Request, response: Response):
+    address = request.client.host if request.client else ""
+    failures = _recent_failures(address)
+    if len(failures) >= LOGIN_TRIES:
+        raise HTTPException(429, detail="too many tries, wait a few minutes")
+    if not hmac.compare_digest(body.password.encode(), SITE_PASSWORD.encode()):
+        failures.append(time.monotonic())
+        failed_logins[address] = failures
         raise HTTPException(401, detail="invalid password")
+    failed_logins.pop(address, None)
     token = signer.dumps({"ok": True})
     # Mark the cookie Secure when the request arrived over HTTPS. Cloudflare
     # terminates TLS and proxies to us over plain HTTP, so trust its
@@ -279,7 +362,7 @@ async def auth(request: Request, response: Response):
     secure = request.headers.get("x-forwarded-proto", request.url.scheme) == "https"
     response.set_cookie(
         COOKIE_NAME, token,
-        httponly=True, samesite="lax", secure=secure, max_age=86400 * 7,
+        httponly=True, samesite="lax", secure=secure, max_age=SESSION_SECONDS,
     )
     return {"ok": True}
 
@@ -350,16 +433,31 @@ async def research_prompt(request: Request):
     return {"prompt": llm.build_research_prompt()}
 
 
+def _looks_like_image(data: bytes) -> bool:
+    """PNG, JPEG or WEBP by its first bytes. Any of the three is fine whatever
+    the extension says: ComfyUI goes by content, and mislabelled ones are common."""
+    return (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff"))
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+
+
+async def _read_upload(file: UploadFile) -> bytes:
+    """Read an upload, stopping just past the limit so a huge file is never
+    pulled into memory only to be refused."""
+    return await file.read(MAX_UPLOAD_BYTES + 1)
+
+
 def _validate_upload(filename: str, file_bytes: bytes) -> str:
     """Returns '' if the upload is usable, else the reason it isn't. Shared by
     the single and batch paths so both reject exactly the same things."""
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if ext not in ("png", "jpg", "jpeg", "webp"):
         return "unsupported image format (use PNG, JPG, or WEBP)"
-    if len(file_bytes) > 20 * 1024 * 1024:
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
         return "image too large (max 20MB)"
     if not file_bytes:
         return "empty file"
+    if not _looks_like_image(file_bytes):
+        return "not a readable PNG, JPG, or WEBP image"
     return ""
 
 
@@ -378,8 +476,6 @@ def _stage_input(job_id: str, file_bytes: bytes, filename: str) -> Path:
 
 
 def _register_job(job_id: str, filename: str, triangles: int, batch_id: str | None):
-    # Position = items in queue + 1 (self) + 1 if a job is currently running
-    position = job_queue.qsize() + 1 + (1 if active_job_id else 0)
     queue_order.append(job_id)
     jobs[job_id] = {
         "status": "queued",
@@ -390,7 +486,6 @@ def _register_job(job_id: str, filename: str, triangles: int, batch_id: str | No
         "prompt_id": None,
         "error": None,
         "files": [],
-        "queue_position": position,
         "triangles": triangles,
         "started_at": None,
         "finished_at": None,
@@ -435,7 +530,7 @@ async def generate(
         raise HTTPException(400, detail="upload an image")
 
     filename = file.filename or "input.png"
-    file_bytes = await file.read()
+    file_bytes = await _read_upload(file)
     reason = _validate_upload(filename, file_bytes)
     if reason:
         raise HTTPException(400, detail=reason)
@@ -474,7 +569,7 @@ async def generate_batch(
     skipped: list[dict] = []
     for f in files:
         filename = f.filename or "input.png"
-        file_bytes = await f.read()
+        file_bytes = await _read_upload(f)
         reason = _validate_upload(filename, file_bytes)
         if reason:
             skipped.append({"filename": filename, "reason": reason})
@@ -501,10 +596,26 @@ async def get_queue(request: Request, batch_id: str | None = None):
             "status": job["status"],
             "progress": job["progress"],
             "stage": job["stage"],
-            "queue_position": job.get("queue_position", 0),
+            "queue_position": _queue_position(job_id),
             "error": job["error"],
             "triangles": job.get("triangles"),
         })
+    if batch_id:
+        # Items that finished before a restart are only in history by now. Add
+        # them back (oldest first) so the batch doesn't come back missing them.
+        finished = [h for h in load_history()
+                    if h.get("batch_id") == batch_id and h.get("job_id") not in jobs]
+        out = [{
+            "job_id": h["job_id"],
+            "batch_id": batch_id,
+            "filename": h.get("filename"),
+            "status": "completed",
+            "progress": 1.0,
+            "stage": "done",
+            "queue_position": 0,
+            "error": None,
+            "triangles": h.get("triangles"),
+        } for h in reversed(finished)] + out
     return {"active": active_job_id, "jobs": out}
 
 
@@ -519,7 +630,10 @@ async def _run_job(job_id: str, input_path: str, filename: str, triangles: int):
 
         # Upload image to ComfyUI
         job["stage"] = "uploading image"
-        comfy_filename = await comfyui.upload_image(file_bytes, filename)
+        # Under our own name: uploads overwrite, so the visitor's filename could
+        # replace an image the owner keeps in ComfyUI's input folder.
+        comfy_filename = await comfyui.upload_image(
+            file_bytes, f"{job_id}{Path(input_path).suffix}")
 
         # Load and prepare workflow
         with open(WORKFLOWS_DIR / "image_to_3d.json") as f:
@@ -625,6 +739,9 @@ async def _run_job(job_id: str, input_path: str, filename: str, triangles: int):
                     except Exception:
                         pass
 
+        if not any(f.endswith(".glb") for f in collected_files):
+            raise RuntimeError("the gpu finished but did not return a model")
+
         job["status"] = "completed"
         job["progress"] = 1.0
         job["stage"] = "done"
@@ -649,11 +766,13 @@ async def _run_job(job_id: str, input_path: str, filename: str, triangles: int):
             "triangles": triangles,
             "size": size,
             "duration": duration,
+            # Set while the job was still running, before it had a history entry
+            **{k: job[k] for k in ("name", "description", "uploaded") if k in job},
         })
 
     except Exception as e:
         job["status"] = "failed"
-        job["error"] = str(e)
+        job["error"] = comfyui.describe_error(e)
         job["stage"] = "failed"
         # A failed job never gets a history entry, so its folder would be an
         # unreachable orphan on the box. Clean it up at the source.
@@ -669,7 +788,7 @@ async def get_job(job_id: str, request: Request):
     duration = None
     if job.get("started_at") and job.get("finished_at"):
         duration = round(job["finished_at"] - job["started_at"])
-    textured_path = JOBS_DIR / job_id / "textured.glb"
+    textured_path = _job_dir(job_id) / "textured.glb"
     size = textured_path.stat().st_size if textured_path.exists() else None
     return {
         "status": job["status"],
@@ -679,7 +798,7 @@ async def get_job(job_id: str, request: Request):
         "total_steps": job["total_steps"],
         "files": job["files"],
         "error": job["error"],
-        "queue_position": job.get("queue_position", 0),
+        "queue_position": _queue_position(job_id),
         "triangles": job.get("triangles"),
         "size": size,
         "duration": duration,
@@ -695,17 +814,18 @@ async def get_file(job_id: str, filename: str, request: Request):
     check_auth(request)
     if filename not in ("textured.glb", "untextured.glb", "texture.png"):
         raise HTTPException(400, detail="invalid filename")
-    path = JOBS_DIR / job_id / filename
+    path = _job_dir(job_id) / filename
     if not path.exists():
         raise HTTPException(404, detail="file not found")
     media = "model/gltf-binary" if filename.endswith(".glb") else "image/png"
     # Per-job files never change once written — let the browser cache them
-    # hard so re-viewing a model or browsing history is instant.
+    # hard so re-viewing a model or browsing history is instant. "private", as
+    # they sit behind the password: a CDN in front must not keep a copy.
     return FileResponse(
         path,
         media_type=media,
         filename=filename,
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
     )
 
 
@@ -716,7 +836,7 @@ async def get_thumb(job_id: str, request: Request):
     atlas, which looks like scrambled noise at 48px. Falls back to texture.png
     for older generations that predate input-image persistence."""
     check_auth(request)
-    job_dir = JOBS_DIR / job_id
+    job_dir = _job_dir(job_id)
     inputs = sorted(job_dir.glob("input.*")) if job_dir.exists() else []
     path = inputs[0] if inputs else (job_dir / "texture.png")
     if not path.exists():
@@ -726,14 +846,14 @@ async def get_thumb(job_id: str, request: Request):
     return FileResponse(
         path,
         media_type=media,
-        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
     )
 
 
 @app.get("/api/jobs/{job_id}/download")
 async def download_zip(job_id: str, request: Request):
     check_auth(request)
-    job_dir = JOBS_DIR / job_id
+    job_dir = _job_dir(job_id)
     if not job_dir.exists():
         raise HTTPException(404, detail="job not found")
     # Get file list from in-memory job or scan directory
@@ -756,10 +876,13 @@ async def download_zip(job_id: str, request: Request):
         name = next((h.get("name") for h in load_history() if h.get("job_id") == job_id), None)
     stem = _safe_filename(name) if name else ""
     zip_name = f"{stem}.zip" if stem else f"3d-model-{job_id}.zip"
+    # Headers are latin-1 only, so a name in any other script goes in filename*.
+    ascii_name = zip_name if zip_name.isascii() else f"3d-model-{job_id}.zip"
     return StreamingResponse(
         buf,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+        headers={"Content-Disposition":
+                 f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(zip_name)}"},
     )
 
 
@@ -780,9 +903,9 @@ async def download_multi(body: MultiDownload, request: Request):
     used_folders: set[str] = set()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for job_id in job_ids:
-            job_dir = JOBS_DIR / job_id
-            if not job_dir.exists():
+            if not JOB_ID.fullmatch(job_id) or not (JOBS_DIR / job_id).exists():
                 continue
+            job_dir = JOBS_DIR / job_id
             job = jobs.get(job_id)
             if job and job.get("files"):
                 file_list = job["files"]
@@ -816,7 +939,7 @@ async def name_item(job_id: str, request: Request, vary: bool = False):
     check_auth(request)
     if not await comfyui.is_online():
         raise HTTPException(503, detail="gpu is offline")
-    job_dir = JOBS_DIR / job_id
+    job_dir = _job_dir(job_id)
     inputs = sorted(job_dir.glob("input.*")) if job_dir.exists() else []
     if not inputs:
         raise HTTPException(404, detail="no input image saved for this item (older generation)")
@@ -846,7 +969,7 @@ async def set_meta(job_id: str, body: MetaUpdate, request: Request):
     just text. Persists to history so the item keeps its name on return, and
     the download zip is named after it."""
     check_auth(request)
-    job_dir = JOBS_DIR / job_id
+    job_dir = _job_dir(job_id)
     in_history = any(h.get("job_id") == job_id for h in load_history())
     if job_id not in jobs and not in_history and not job_dir.exists():
         raise HTTPException(404, detail="item not found")
@@ -866,7 +989,7 @@ async def set_uploaded(job_id: str, body: UploadedUpdate, request: Request):
     lets the group avoid two people uploading the same item. Persists to
     history so it survives restarts and shows in everyone's list."""
     check_auth(request)
-    job_dir = JOBS_DIR / job_id
+    job_dir = _job_dir(job_id)
     in_history = any(h.get("job_id") == job_id for h in load_history())
     if job_id not in jobs and not in_history and not job_dir.exists():
         raise HTTPException(404, detail="item not found")
@@ -895,7 +1018,7 @@ async def delete_history_entry(job_id: str, request: Request):
     # Delete the files on disk FIRST. If this fails, surface the error and
     # keep the history entry — never leave the site and the box out of sync
     # (i.e. entry gone from the UI but files still on the server).
-    job_dir = JOBS_DIR / job_id
+    job_dir = _job_dir(job_id)
     if job_dir.exists():
         try:
             shutil.rmtree(job_dir)
@@ -923,6 +1046,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 class NoCacheStaticMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
         path = request.url.path
         # Vendored third-party libs are version-pinned and large — cache hard
         # so the ~1 MB model-viewer isn't re-fetched every session.

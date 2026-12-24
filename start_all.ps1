@@ -10,6 +10,9 @@ $OLLAMA_EXE   = if ($env:OLLAMA_EXE) { $env:OLLAMA_EXE }
                 else { Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe" }
 $COMFYUI_BAT  = $env:COMFYUI_BAT
 $BACKEND_PORT = 8080
+# The README installs the requirements into venv\, so run the backend from there.
+$PYTHON       = Join-Path $PSScriptRoot "venv\Scripts\python.exe"
+if (-not (Test-Path $PYTHON)) { $PYTHON = "python" }
 $OLLAMA_URL   = "http://127.0.0.1:11435"
 $COMFYUI_URL  = "http://127.0.0.1:8188"
 $BACKEND_URL  = "http://127.0.0.1:$BACKEND_PORT"
@@ -89,7 +92,7 @@ try {
     } else {
         $env:PYTHONIOENCODING = "utf-8"
         Write-Host "  starting..."
-        $p = Start-Process -FilePath "python" `
+        $p = Start-Process -FilePath $PYTHON `
             -ArgumentList "-m","uvicorn","backend.main:app","--host","0.0.0.0","--port",$BACKEND_PORT,"--reload" `
             -PassThru `
             -RedirectStandardOutput (Join-Path $LOG_DIR "backend-out.log") `

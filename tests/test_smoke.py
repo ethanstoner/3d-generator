@@ -71,11 +71,13 @@ def test_finalize_description_caps_length():
 
 
 @pytest.mark.parametrize("filename,body,ok", [
-    ("x.png", b"abc", True),
-    ("x.jpg", b"abc", True),
-    ("x.webp", b"abc", True),
-    ("x.gif", b"abc", False),
-    ("noext", b"abc", False),
+    ("x.png", b"\x89PNG\r\n\x1a\n...", True),
+    ("x.jpg", b"\xff\xd8\xff\xe0...", True),
+    ("x.webp", b"RIFF....WEBPVP8 ", True),
+    ("really-a-jpeg.png", b"\xff\xd8\xff\xe0...", True),
+    ("x.png", b"<html>", False),
+    ("x.gif", b"GIF89a", False),
+    ("noext", b"\x89PNG\r\n\x1a\n...", False),
     ("x.png", b"", False),
 ])
 def test_validate_upload(filename, body, ok):

@@ -104,6 +104,10 @@ async def refine_idea(idea: str) -> dict:
         raise RuntimeError("ollama not reachable — is it running? try: ollama serve") from e
     except httpx.HTTPStatusError as e:
         raise RuntimeError(f"ollama returned {e.response.status_code}") from e
+    except httpx.TimeoutException as e:
+        raise RuntimeError("ollama took too long to answer, try again") from e
+    except httpx.TransportError as e:
+        raise RuntimeError("lost connection to ollama, try again") from e
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError as e:
@@ -194,6 +198,10 @@ async def describe_image(image_b64: str, vary: bool = False) -> dict:
         raise RuntimeError("ollama not reachable — is it running? try: ollama serve") from e
     except httpx.HTTPStatusError as e:
         raise RuntimeError(f"ollama returned {e.response.status_code}") from e
+    except httpx.TimeoutException as e:
+        raise RuntimeError("ollama took too long to answer, try again") from e
+    except httpx.TransportError as e:
+        raise RuntimeError("lost connection to ollama, try again") from e
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError as e:

@@ -51,7 +51,7 @@ async function authenticate() {
             body: JSON.stringify({ password: pw }),
         });
         if (!r.ok) {
-            errEl.textContent = 'wrong password';
+            errEl.textContent = r.status === 429 ? 'too many tries, wait a few minutes' : 'wrong password';
             errEl.classList.remove('hidden');
             return;
         }
@@ -66,10 +66,20 @@ function showApp() {
     document.getElementById('auth-gate').classList.add('hidden');
     document.getElementById('app').classList.remove('hidden');
     checkGpuStatus();
+    clearInterval(statusInterval);
     statusInterval = setInterval(checkGpuStatus, 30000);
     selectTriangles(selectedTriangles);
     resumeActiveJob();
     resumeActiveBatch();
+}
+
+// The session ran out (or the password changed). Go back to the gate; the saved
+// job and batch ids re-attach after signing in again.
+function showGate() {
+    [statusInterval, pollInterval, batchPollInterval].forEach(clearInterval);
+    activeJobId = null;
+    document.getElementById('app').classList.add('hidden');
+    document.getElementById('auth-gate').classList.remove('hidden');
 }
 
 // If a generation was in flight when the page was last open (refresh, phone
@@ -117,6 +127,7 @@ async function resumeFromHistory(id) {
         const data = await r.json();
         const item = data.find(h => h.job_id === id);
         if (item) {
+            document.getElementById('error-section').classList.add('hidden');
             showPreview(id, item.files, {
                 triangles: item.triangles, size: item.size, duration: item.duration,
                 name: item.name, description: item.description, uploaded: item.uploaded,
@@ -140,6 +151,7 @@ async function checkGpuStatus() {
     const textEl = document.getElementById('gpu-status-text');
     try {
         const r = await fetch('/api/status');
+        if (r.status === 401) { showGate(); return; }
         const data = await r.json();
         gpuOnline = data.online;
     } catch (e) {
@@ -325,7 +337,18 @@ function formatEta(sec) {
 async function pollJob() {
     if (!activeJobId) return;
     try {
-        const r = await fetch(`/api/jobs/${activeJobId}`);
+        const id = activeJobId;
+        const r = await fetch(`/api/jobs/${id}`);
+        if (r.status === 401) { showGate(); return; }
+        if (r.status === 404) {
+            // The server restarted after finishing it (then history has it), or
+            // it was deleted. Either way there is nothing left to wait for.
+            clearInterval(pollInterval);
+            showError('this generation is no longer on the server');
+            await resumeFromHistory(id);
+            return;
+        }
+        if (!r.ok) return;  // a hiccup: try again on the next tick
         const data = await r.json();
         const pct = Math.round(data.progress * 100);
         document.getElementById('progress-fill').style.width = pct + '%';
@@ -443,7 +466,12 @@ async function startBatchGeneration() {
         // Hand the local previews over to the tray (keyed by filename) and drop
         // the selection *without* revoking — the tray owns those URLs now.
         releaseBatchThumbs();
-        picked.forEach(e => { batchThumbs[e.file.name] = e.url; });
+        // Two files can share a name (image.png from two folders). Those use the
+        // server's thumbnail, which goes by job id, instead of each other's.
+        picked.forEach(e => {
+            const shared = picked.filter(p => p.file.name === e.file.name).length > 1;
+            if (shared) URL.revokeObjectURL(e.url); else batchThumbs[e.file.name] = e.url;
+        });
         selectedFiles = [];
         renderRejected([]);
         renderSelection();
@@ -819,6 +847,12 @@ function showPreview(jobId, files, stats) {
     preview = { jobId, files: files || [], loaded: {}, fromHistory: false };
     document.getElementById('preview-section').classList.remove('hidden');
 
+    // Clear the last item first: one without, say, a texture file would
+    // otherwise show the previous item's under its own name.
+    ['viewer-textured', 'viewer-untextured', 'texture-image'].forEach(v => {
+        document.getElementById(v).removeAttribute('src');
+        document.getElementById(v).removeAttribute('poster');
+    });
     const tv = document.getElementById('viewer-textured');
     if (preview.files.includes('textured.glb')) {
         // Use the already-downloaded texture as a poster for instant feedback
@@ -1133,8 +1167,10 @@ async function loadHistory() {
                 : '';
             const triBadge = triLabel ? `<span class="history-tris">${triLabel}</span>` : '';
             const upBadge = item.uploaded ? '<span class="history-uploaded">✓ uploaded</span>' : '';
-            const stats = JSON.stringify({ triangles: item.triangles, size: item.size, duration: item.duration, name: item.name, description: item.description, uploaded: item.uploaded }).replace(/"/g, '&quot;');
-            return `<div class="history-item${item.uploaded ? ' uploaded' : ''}" onclick="loadFromHistory('${item.job_id}', ${JSON.stringify(item.files).replace(/"/g, '&quot;')}, ${stats})">
+            // escapeHtml, not just the quotes: a name containing the text "&quot;"
+            // would decode to a real quote and run as script in the onclick.
+            const stats = escapeHtml(JSON.stringify({ triangles: item.triangles, size: item.size, duration: item.duration, name: item.name, description: item.description, uploaded: item.uploaded }));
+            return `<div class="history-item${item.uploaded ? ' uploaded' : ''}" onclick="loadFromHistory('${item.job_id}', ${escapeHtml(JSON.stringify(item.files))}, ${stats})">
                 <img class="history-thumb" src="/api/jobs/${item.job_id}/thumb" alt="" onerror="this.outerHTML='<div class=&quot;history-thumb&quot;></div>'">
                 <div class="history-info">
                     <div class="history-name">${escapeHtml(item.name || item.filename || item.job_id)}${upBadge}</div>

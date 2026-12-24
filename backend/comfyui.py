@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import uuid
 import asyncio
@@ -8,10 +9,22 @@ import websockets
 CLIENT_ID = str(uuid.uuid4())
 
 def get_comfyui_url():
-    return os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")
+    return os.getenv("COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 
 def get_output_dir():
     return os.getenv("COMFYUI_OUTPUT_DIR", "")
+
+def describe_error(e: Exception) -> str:
+    """What to show the user when a job fails. Transport errors are blank or
+    technical, and an HTTP error's text contains the GPU host's address."""
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"the gpu server answered with an error ({e.response.status_code})"
+    if isinstance(e, (asyncio.TimeoutError, httpx.TimeoutException)):
+        return "the gpu stopped responding"
+    if isinstance(e, (httpx.TransportError, websockets.WebSocketException, ConnectionError)):
+        return "lost connection to the gpu"
+    return str(e) or type(e).__name__
+
 
 async def is_online() -> bool:
     """Check if ComfyUI is reachable."""
@@ -56,13 +69,14 @@ async def download_output(filename: str, subfolder: str = "", filetype: str = "o
         r.raise_for_status()
         return r.content
 
-async def find_latest_numbered_output(prefix: str, ext: str, max_index: int = 200, batch: int = 20) -> str | None:
+async def find_latest_numbered_output(prefix: str, ext: str, window: int = 200, batch: int = 20) -> str | None:
     """Find the highest-numbered '{prefix}_NNNNN_.{ext}' file that exists in
     ComfyUI's output dir by probing /view with HEAD requests. Used in
     production, where the Linux backend can't see the Windows output directory
-    over the LAN. Probes in descending concurrent batches so it resolves in a
-    couple of round-trips instead of up to `max_index` sequential ones. Returns
-    the same result as a 200->1 linear scan (highest existing index <= max_index)."""
+    over the LAN. ComfyUI never resets the counter, so there is no top number to
+    count down from: walk up one window at a time, `batch` probes at once, and
+    stop at the first empty window after a hit. The first windows may be empty
+    if old files were cleaned up, so the search only gives up after ten."""
     url = f"{get_comfyui_url()}/view"
     async with httpx.AsyncClient(timeout=5.0) as client:
         async def exists(i: int):
@@ -72,15 +86,17 @@ async def find_latest_numbered_output(prefix: str, ext: str, max_index: int = 20
                 return i if r.status_code == 200 else None
             except Exception:
                 return None
-        hi = max_index
-        while hi > 0:
-            lo = max(1, hi - batch + 1)
-            results = await asyncio.gather(*(exists(i) for i in range(lo, hi + 1)))
-            found = [i for i in results if i is not None]
-            if found:
-                return f"{prefix}_{max(found):05d}_.{ext}"
-            hi = lo - 1
-    return None
+        latest, start = None, 1
+        while True:
+            top = None
+            for lo in range(start, start + window, batch):
+                results = await asyncio.gather(*(exists(i) for i in range(lo, lo + batch)))
+                top = max((i for i in results if i is not None), default=top)
+            if top is None and (latest is not None or start > window * 9):
+                break
+            latest = top or latest
+            start += window
+    return f"{prefix}_{latest:05d}_.{ext}" if latest else None
 
 
 def list_output_files(prefix: str, ext: str) -> list[str]:
@@ -139,13 +155,25 @@ for _nid, _weight in PIPELINE_ORDER:
     NODE_PROGRESS_RANGE[_nid] = (_cumulative / 100, (_cumulative + _weight) / 100)
     _cumulative += _weight
 
+def _rejection_reason(response: httpx.Response) -> str:
+    """ComfyUI answers {"error": {"message", ...}, "node_errors": {id: {"errors": [...]}}}."""
+    try:
+        body = response.json()
+        reasons = [body["error"]["message"]]
+        for node in (body.get("node_errors") or {}).values():
+            reasons += [f"{e['message']}: {e.get('details', '')}".rstrip(": ") for e in node["errors"]]
+        return "; ".join(reasons)[:300]
+    except Exception:
+        return "no reason given"
+
+
 async def submit_and_listen(workflow: dict, on_progress, timeout: float = 600):
     """Open WebSocket FIRST, then submit workflow, then listen for progress.
     This ensures we don't miss any progress events.
     on_progress(stage, step, total_steps, overall_progress) is called on each update.
     Returns prompt_id when complete.
     Raises RuntimeError on execution error or timeout."""
-    ws_url = f"ws://{get_comfyui_url().replace('http://', '')}/ws?clientId={CLIENT_ID}"
+    ws_url = f"{re.sub(r'^http', 'ws', get_comfyui_url())}/ws?clientId={CLIENT_ID}"
     current_stage = "starting"
     current_node = None
 
@@ -160,6 +188,10 @@ async def submit_and_listen(workflow: dict, on_progress, timeout: float = 600):
         payload = {"prompt": workflow, "client_id": CLIENT_ID}
         async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.post(f"{get_comfyui_url()}/prompt", json=payload)
+            if r.status_code == 400:
+                # The usual cause is a missing custom node or model file, and
+                # ComfyUI's own message names it.
+                raise RuntimeError(f"ComfyUI rejected the workflow: {_rejection_reason(r)}")
             r.raise_for_status()
             prompt_id = r.json()["prompt_id"]
 
@@ -222,5 +254,8 @@ async def submit_and_listen(workflow: dict, on_progress, timeout: float = 600):
             elif msg_type == "execution_error" and data.get("prompt_id") == prompt_id:
                 error_msg = data.get("exception_message", "unknown error")
                 raise RuntimeError(f"ComfyUI error: {error_msg}")
+
+            elif msg_type == "execution_interrupted" and data.get("prompt_id") == prompt_id:
+                raise RuntimeError("the generation was cancelled in ComfyUI")
 
     return prompt_id
