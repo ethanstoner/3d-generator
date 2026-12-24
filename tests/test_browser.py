@@ -1,5 +1,6 @@
 """The page itself, in a real browser. Optional: skipped unless Playwright is
 installed (pip install playwright, then playwright install chromium)."""
+import base64
 import json
 import sys
 import time
@@ -11,6 +12,10 @@ sync_api = pytest.importorskip("playwright.sync_api")
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_audit import App, PASSWORD, PNG, app, comfy, wait_until  # noqa: F401  (fixtures)
+
+# One red pixel. The page swaps out thumbnails it cannot decode, so this one is real.
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
 
 
 @pytest.fixture(scope="module")
@@ -103,8 +108,8 @@ def test_too_many_wrong_passwords_says_so(browser, app):
 def test_two_files_with_one_name_keep_their_own_pictures(app, comfy, page):
     comfy.mode = "slow"
     page.set_input_files("#file-input", [
-        {"name": "image.png", "mimeType": "image/png", "buffer": PNG},
-        {"name": "image.png", "mimeType": "image/png", "buffer": PNG + b"2"}])
+        {"name": "image.png", "mimeType": "image/png", "buffer": PIXEL},
+        {"name": "image.png", "mimeType": "image/png", "buffer": PIXEL + b"2"}])
     page.click("#generate-btn")
     page.wait_for_selector(".batch-item")
     shown = page.eval_on_selector_all(".batch-thumb", "els => els.map(e => e.getAttribute('src'))")
